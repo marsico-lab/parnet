@@ -10,6 +10,40 @@ import parnet.tokenization as _tokenization
 from parnet.layers import ResConvBlock1D, StemConv1D, TargetControlMix, _LegacyStateMixin
 from parnet.utils import sequence_to_onehot
 
+_WARNED_UNNORMALISED = False
+
+
+def _warn_once_if_unnormalised(outputs: dict) -> None:
+    """Warn the first time a log-space `total` is returned that does not sum to 1.
+
+    Log-space mixing adds an unbounded coefficient to an already-normalised target
+    profile, which shifts the whole thing by a constant. The result is still the right
+    shape, but it is not a log-probability, and `.exp()` on it overflows float32. Users
+    reach for `.exp()` because it is the obvious inverse of `.log()`, so the warning fires
+    where the object is created rather than where it is misused.
+
+    Once per process: this is a property of the model, not of the call.
+    """
+    global _WARNED_UNNORMALISED
+    if _WARNED_UNNORMALISED:
+        return
+    total = outputs.get('total')
+    if total is None or not torch.is_floating_point(total):
+        return
+    with torch.no_grad():
+        offset = torch.logsumexp(total.float(), dim=-1)
+        if bool((offset.abs() > 1e-3).any()):
+            _WARNED_UNNORMALISED = True
+            warnings.warn(
+                "this model's `total` track is NOT normalised in log space: the mixing "
+                'coefficient is added as an unbounded logit, which shifts the profile by a '
+                'constant (up to several hundred). Do not call .exp() on it -- it overflows '
+                'float32 to inf. Use parnet.to_probs(outputs) instead. `target` and '
+                '`control` are unaffected.',
+                UserWarning,
+                stacklevel=3,
+            )
+
 
 def _deprecated_from_sequence(replacement: str):
     """Mark a convenience method that takes raw strings as deprecated.
@@ -97,33 +131,47 @@ class RBPNet(_LegacyStateMixin, nn.Module):
 
     def forward(
         self,
-        sequence: torch.Tensor = None,
-        to_probs=False,
+        sequence: torch.Tensor | None = None,
         *,
-        input_ids: torch.Tensor = None,
-        attention_mask: torch.Tensor = None,
-        mask_padding: bool = True,
+        to_probs: bool = True,
+        input_ids: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        exclude_padding: bool = True,
+        mask_padding: bool | None = None,
     ) -> dict[str, torch.Tensor]:
         """Predict the target, control and total tracks.
 
-        The tracks are **log-probabilities over position**, not logits.
-        `target` and `control` are normalised along the length axis: exponentiate either and it sums to 1.
-        `total` is normalised too for convex mixing, but not for log-space mixing such as the released 21M, where the mixing coefficient is added as an unbounded logit and shifts the whole profile by a constant.
+        By default the tracks come back as **probabilities over position**, which is the
+        space they can be read and compared in. Pass `to_probs=False` to get the head
+        output unmodified, which is what training uses.
+
+        In log space the tracks are log-probabilities, not logits.
+        `target` and `control` are normalised along the length axis.
+        `total` is normalised too for convex mixing, but not for log-space mixing such as the released 21M, where the mixing coefficient is added as an unbounded logit and shifts the whole profile by a constant; its `exp()` overflows, so convert with `parnet.to_probs` rather than by hand.
 
         Args:
             sequence: One-hot sequences of shape (batch, channels, length).
-            to_probs: Softmax every track along the length axis before returning.
-                This is the way to get a distribution out of a log-space-mixed `total`, whose `exp()` otherwise overflows.
+            to_probs: Return probabilities over position instead of log-probabilities. Defaults to True.
+                Implemented as a call to `parnet.to_probs`, so converting afterwards gives an identical result.
             input_ids: Token ids of shape (batch, length), as an alternative to `sequence`.
                 Padding carries its own id, so these are self-describing and no mask has to be passed with them.
             attention_mask: Accepted for symmetry with the tokenizer and unused; padding is read from `input_ids` instead.
-            mask_padding: With `to_probs`, normalise over real positions only, so no probability is spent on positions that do not exist.
-                Requires `input_ids`; a one-hot input has already lost the distinction between padding and `N`.
+            exclude_padding: With `to_probs`, normalise over real positions only, so no probability is spent on positions that do not exist.
+                Padded positions come back as exactly 0.0. Requires `input_ids`; a one-hot input has already lost the distinction between padding and `N`, and is a silent no-op.
                 Set it False to reproduce training-time normalisation, which ran over the whole window.
+            mask_padding: Deprecated name for `exclude_padding`.
 
         Returns:
-            `target`, `control` and `total` of shape (batch, tasks, length), plus `mix_coeff` and `target_weight` of shape (batch, tasks).
+            `target`, `control` and `total` of shape (batch, tasks, length), `mix_coeff` and `target_weight` of shape (batch, tasks), and `mask` of shape (batch, length).
+            `mask` is always present, and is all-True when padding is not derivable from the input.
         """
+        if mask_padding is not None:
+            warnings.warn(
+                'mask_padding was renamed exclude_padding and will be removed at 1.0.',
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            exclude_padding = mask_padding
         if sequence is None and input_ids is None:
             raise ValueError('pass either a one-hot `sequence` (B, 4, L) or `input_ids` (B, L)')
         if sequence is not None and input_ids is not None:
@@ -161,26 +209,25 @@ class RBPNet(_LegacyStateMixin, nn.Module):
         if isinstance(x, torch.Tensor):
             x = {'total': x}
 
-        if to_probs:
-            # Normalise over real positions only when we can tell which they are. Padding
-            # carries its own id, so passing `input_ids` is enough and no mask has to
-            # travel alongside; a one-hot input has already lost the distinction.
-            keep = None
-            if mask_padding and padding_ids is not None:
-                keep = padding_ids != _tokenization.PAD_INDEX
-                if bool(keep.all()):
-                    keep = None
+        # `mask` is always present, so callers never infer which positions are real from
+        # the presence or absence of a key. Padding carries its own id, so `input_ids` is
+        # enough to derive it; a one-hot input has already lost the distinction, and every
+        # position is then reported as real.
+        if padding_ids is not None:
+            mask = padding_ids != _tokenization.PAD_INDEX
+        else:
+            mask = torch.ones(sequence.shape[0], sequence.shape[-1], dtype=torch.bool, device=sequence.device)
+        x['mask'] = mask
 
-            for track in ('total', 'target', 'control'):
-                if track not in x:
-                    continue
-                if keep is None:
-                    x[track] = x[track].softmax(dim=-1)
-                else:
-                    # Send padded positions to -inf before the softmax, so they receive no
-                    # probability and the real positions sum to 1 on their own.
-                    masked = x[track].masked_fill(~keep.unsqueeze(1), float('-inf'))
-                    x[track] = masked.softmax(dim=-1)
+        if to_probs:
+            from parnet.outputs import to_probs as _to_probs
+
+            # An all-True mask means 'treat every position as real', which is the
+            # whole-window softmax training used. Passing None here would instead let
+            # the helper fall back to x['mask'] and silently re-enable exclusion.
+            x = _to_probs(x, mask=mask if exclude_padding else torch.ones_like(mask))
+        else:
+            _warn_once_if_unnormalised(x)
         return x
 
     @classmethod
@@ -201,7 +248,7 @@ class RBPNet(_LegacyStateMixin, nn.Module):
         return _save_pretrained(self, stem, name=name, extra=extra)
 
     @_deprecated_from_sequence('model(**encoded)')
-    def predict_from_sequence(self, sequences: str | list[str], to_probs=False):
+    def predict_from_sequence(self, sequences: str | list[str], *, to_probs: bool = True) -> dict[str, torch.Tensor]:
         """Predicts RBP binding probabilities from a sequence.
 
         Args:
@@ -220,7 +267,7 @@ class RBPNet(_LegacyStateMixin, nn.Module):
 
         return self.forward(sequence_onehot, to_probs=to_probs)
 
-    def embed(self, sequence: torch.Tensor, aggregation: str = None):
+    def embed(self, sequence: torch.Tensor, aggregation: str | None = None) -> torch.Tensor:
         """Returns sequence embeddings.
 
         Args:

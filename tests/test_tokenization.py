@@ -69,9 +69,16 @@ def test_iupac_codes_are_rejected_with_positions(tok):
     assert "(3, 'R')" in msg and "(4, 'Y')" in msg
 
 
-def test_gap_characters_are_rejected(tok):
+def test_the_pad_character_is_part_of_the_alphabet(tok):
+    """`-` is padding, not a gap: parnet.padding.pad writes it, so encode must accept it."""
+    from parnet.tokenization import PAD_INDEX
+
+    assert tok.encode('AC-GT') == [0, 1, PAD_INDEX, 2, 3]
+
+
+def test_iupac_codes_are_still_rejected(tok):
     with pytest.raises(TokenizationError, match='outside ACGTUN'):
-        tok.encode('AC-GT')
+        tok.encode('ACRYGT')
 
 
 def test_batch_of_equal_length_has_no_attention_mask(tok):
@@ -86,9 +93,11 @@ def test_unequal_lengths_are_refused(tok):
         tok(['ACGT', 'AC'])
 
 
-def test_ragged_output_is_available_without_padding(tok):
-    out = tok(['ACGT', 'AC'], batched=False)
-    assert [t.shape[0] for t in out['input_ids']] == [4, 2]
+def test_padding_first_makes_a_ragged_batch_stackable(tok):
+    from parnet.padding import pad
+
+    out = tok(pad(['ACGT', 'AC'], side='right'))
+    assert out['input_ids'].shape == (2, 4)
     assert 'attention_mask' not in out
 
 

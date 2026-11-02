@@ -34,42 +34,48 @@ seq = 'ACGUACGU' * 75  # 600 nt, the window the models were trained on
 encoded = tokenizer([seq, seq])  # (2, 600); a bare string would give (1, 600)
 
 with torch.no_grad():
-    out = model(**encoded, to_probs=True)
+    out = model(**encoded)
 
 out['target']  # (batch, tasks, length)  probability over positions, sums to 1
 out['control']  # (batch, tasks, length)  probability over positions, sums to 1
 out['total']  # (batch, tasks, length)  the learned combination
+out['mask']  # (batch, length)         True at real positions
 out['mix_coeff']  # (batch, tasks)         raw output of the mixing layer
 out['target_weight']  # (batch, tasks)         w in [0, 1], the share carried by target
 ```
 
-Drop `to_probs=True` to get log-probabilities instead.
-That is the better scale for anything that compares profiles, and it is what the training loss consumes.
-Without it, `total` from a log-space-mixed model such as the 21M carries the mixing coefficient as an additive offset, so it is a shape without a scale and `exp()` overflows.
+Pass `to_probs=False` for log-probabilities, which is the space the training loss consumes.
+There, `total` from a log-space-mixed model such as the released 21M carries the mixing coefficient as an additive offset, so it is a shape without a scale.
+Do not call `.exp()` on it: that offset reaches several hundred, and float32 `exp` overflows above 88.7.
+Convert with `parnet.to_probs`, which `to_probs=True` is itself implemented as, so the two routes give identical results.
+
+```python
+probs = parnet.to_probs(out)  # the whole output dict
+total = parnet.to_probs(out['total'], mask=out['mask'])  # one track
+```
 
 `from_pretrained` takes a **stem**; it appends `.safetensors` for the weights and
 `.config.json` for the architecture, and returns the model in eval mode.
 
 ### Sequences of different lengths
 
-The tokenizer does not pad, because where a short sequence sits inside the window changes
-every prediction and is not a default worth guessing.
-Ask for the ragged form, then pad, choosing the side:
+The tokenizer always returns one `(batch, length)` tensor, and raises on sequences of different lengths rather than returning a second shape.
+Padding is a modelling choice, because where a short sequence sits inside the window changes every prediction, so it has to be asked for.
+It happens on the strings, before tokenizing:
 
 ```python
-from parnet.padding import pad_sequences
-
-ragged = tokenizer([seq, seq[:400]], batched=False)  # list of 1-D tensors, lengths 600 and 400
-padded = pad_sequences(ragged, side='center')  # 'left', 'right', or a pad_side code
+padded = parnet.pad([seq, seq[:400]], side='center')  # 'left', 'right', or a pad_side code
+encoded = tokenizer(padded)
 
 with torch.no_grad():
-    out = model(**padded, to_probs=True)
+    out = model(**encoded)
 ```
 
-Padding has its own token id, so `padded['input_ids']` records which positions were
-invented and nothing has to be passed alongside it.
-`to_probs` then normalises over the real positions only, and `tokenizer.decode` gives the
-original sequences back.
+`parnet.pad` returns strings, so you can print one and see exactly what was added and where.
+The pad character `-` has its own token id, so `encoded['input_ids']` records which positions were invented and nothing has to travel alongside it.
+`out['mask']` reports the same thing, the probabilities are normalised over the real positions only and padded positions come back as exactly `0.0`, and `tokenizer.decode` gives the original sequence back.
+
+If you would rather not pad at all, tokenize one sequence at a time in your own loop.
 
 Nothing is truncated.
 Stride is 1 and padding is `same` throughout, so output length equals input length.
@@ -100,29 +106,25 @@ tokenizer = parnet.RnaTokenizer()
 tokenizer('ACGT')  # same ids as 'acgu'
 ```
 
-Anything outside `ACGTUN` raises `TokenizationError`, naming the offending positions.
+Anything outside `ACGTUN` and the pad character `-` raises `TokenizationError`, naming the offending positions.
 
-The tokenizer provides an argument `batched=True`, that stacks a list of sequences into one `(batch, length)` tensor.
-This requires the sequences to be the same length. 
-`batched=False` returns a list of 1-D tensors and leaves ragged input ragged:
+A list of sequences becomes one `(batch, length)` tensor and a bare string becomes `(1, length)`.
+Sequences of different lengths raise, and the message names both ways out:
 
 ```python
 tokenizer(['ACGU', 'GGCC'])  # (2, 4) tensor
-tokenizer(['ACGU', 'GG'], batched=False)  # [tensor(4), tensor(2)]
+tokenizer('ACGU')  # (1, 4) tensor
+tokenizer(['ACGU', 'GG'])  # TokenizationError
 ```
 
-Padding lives in `parnet.padding`, where the side has to be stated:
+Padding lives in `parnet.padding` and works on strings, so the side has to be stated and the result can be read:
 
 ```python
-from parnet.padding import pad_sequences
-
-encoded = tokenizer(['ACGU', 'GG'], batched=False)
-pad_sequences(encoded, side='center')  # also 'left', 'right', or one side per sequence
+parnet.pad(['ACGU', 'GG'], side='center')  # ['ACGU', '-GG-']
 ```
 
-It accepts the dataset layer's integer `pad_side` codes (`0` center, `1` left, `2` right,
-`-1` none), always returns an `attention_mask` so no caller has to infer which positions
-were invented, and refuses to truncate. 
+`side` is `'left'`, `'right'` or `'center'`, given once or once per sequence.
+It also accepts the dataset layer's integer `pad_side` codes (`0` center, `1` left, `2` right, `-1` none), and refuses to truncate. 
 
 The center tie-break is ceil-left, floor-right, matching the 600 nt source tiles; this is checked against the dataset layer's own
 `_compute_pad_sizes`. 

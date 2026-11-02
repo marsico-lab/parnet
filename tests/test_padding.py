@@ -1,10 +1,10 @@
-"""Tests for padding, kept separate from tokenization."""
+"""Tests for padding, which happens in nucleotide space before tokenization."""
 
 import pytest
 import torch
 
-from parnet.padding import PAD_SIDE_CODES, pad_sequences, pad_sizes
-from parnet.tokenization import PAD_INDEX, RnaTokenizer, TokenizationError
+from parnet.padding import PAD_SIDE_CODES, pad, pad_sizes
+from parnet.tokenization import PAD_CHAR, PAD_INDEX, RnaTokenizer, TokenizationError
 
 
 @pytest.fixture
@@ -12,40 +12,62 @@ def tok():
     return RnaTokenizer()
 
 
-# -- the tokenizer no longer pads ----------------------------------------------------
+# -- the tokenizer does not pad, and always returns one shape ------------------------
 
 
-def test_batched_requires_equal_lengths(tok):
+def test_equal_lengths_stack(tok):
     out = tok(['ACGT', 'UGCA'])
     assert out['input_ids'].shape == (2, 4)
-    assert 'attention_mask' not in out, 'nothing was invented, so there is nothing to mask'
+    assert 'attention_mask' not in out, 'padding carries its own id; nothing travels alongside'
 
 
-def test_batched_rejects_ragged_and_names_the_way_out(tok):
-    with pytest.raises(TokenizationError, match='pad_sequences'):
+def test_ragged_is_refused_and_both_ways_out_are_named(tok):
+    with pytest.raises(TokenizationError) as e:
         tok(['ACGT', 'AC'])
+    msg = str(e.value)
+    assert 'parnet.padding.pad' in msg, 'the padding route must be named'
+    assert 'one at a time' in msg, 'the looping route must be named'
 
 
-def test_unbatched_leaves_ragged_input_ragged(tok):
-    out = tok(['ACGT', 'AC'], batched=False)
-    assert isinstance(out['input_ids'], list)
-    assert [t.shape[0] for t in out['input_ids']] == [4, 2]
-    assert all(t.dim() == 1 for t in out['input_ids'])
+def test_batched_is_gone_and_says_so(tok):
+    with pytest.raises(TokenizationError, match='batched= was removed'):
+        tok(['ACGT', 'AC'], batched=False)
 
 
-# -- sides ---------------------------------------------------------------------------
+# -- padding happens on strings -------------------------------------------------------
 
 
-def test_right_padding_puts_the_sequence_first(tok):
-    out = pad_sequences(tok(['ACGT', 'AC'], batched=False), side='right')
-    assert out['input_ids'][1].tolist() == [0, 1, PAD_INDEX, PAD_INDEX]
-    assert out['attention_mask'][1].tolist() == [1, 1, 0, 0]
+def test_pad_returns_strings():
+    assert pad(['ACGU', 'AC'], side='right') == ['ACGU', 'AC--']
 
 
-def test_left_padding_puts_the_sequence_last(tok):
-    out = pad_sequences(tok(['ACGT', 'AC'], batched=False), side='left')
-    assert out['input_ids'][1].tolist() == [PAD_INDEX, PAD_INDEX, 0, 1]
-    assert out['attention_mask'][1].tolist() == [0, 0, 1, 1]
+def test_right_padding_puts_the_sequence_first():
+    assert pad(['ACGT', 'AC'], side='right')[1] == 'AC--'
+
+
+def test_left_padding_puts_the_sequence_last():
+    assert pad(['ACGT', 'AC'], side='left')[1] == '--AC'
+
+
+def test_a_single_string_is_accepted():
+    assert pad('AC', length=4, side='right') == ['AC--']
+
+
+def test_pad_char_is_configurable():
+    assert pad(['ACGU', 'AC'], side='right', pad_char='N') == ['ACGU', 'ACNN']
+
+
+def test_pad_char_must_be_one_character():
+    with pytest.raises(ValueError, match='single character'):
+        pad(['AC'], length=4, pad_char='--')
+
+
+def test_pad_refuses_pre_tokenized_input():
+    with pytest.raises(ValueError, match='tokenize after padding'):
+        pad([[0, 1, 2]], length=4)
+
+
+# -- sides ----------------------------------------------------------------------------
 
 
 def test_centre_tie_break_is_ceil_left():
@@ -59,13 +81,11 @@ def test_centre_tie_break_is_ceil_left():
     assert pad_sizes(length=2, target=6, side='center') == (2, 2), 'even padding is symmetric'
 
 
-def test_centre_padding_on_an_odd_deficit(tok):
-    out = pad_sequences(tok(['ACGTA', 'AC'], batched=False), side='center')
-    assert out['input_ids'][1].tolist() == [PAD_INDEX, PAD_INDEX, 0, 1, PAD_INDEX]
-    assert out['attention_mask'][1].tolist() == [0, 0, 1, 1, 0]
+def test_centre_padding_on_an_odd_deficit():
+    assert pad(['ACGTA', 'AC'], side='center')[1] == '--AC-'
 
 
-# -- the dataset layer's integer codes -----------------------------------------------
+# -- the dataset layer's integer codes ------------------------------------------------
 
 
 def test_pad_side_codes_match_the_dataset_layer():
@@ -84,61 +104,72 @@ def test_codes_and_names_agree(code, expected):
 
 def test_a_bool_is_not_a_pad_side_code():
     """True would otherwise silently mean code 1, i.e. left."""
-    with pytest.raises(TokenizationError, match='pad_side code'):
+    with pytest.raises(ValueError, match='pad_side code'):
         pad_sizes(length=2, target=5, side=True)
 
 
 def test_unknown_code_is_rejected():
-    with pytest.raises(TokenizationError, match='unknown pad_side code'):
+    with pytest.raises(ValueError, match='unknown pad_side code'):
         pad_sizes(length=2, target=5, side=7)
 
 
-# -- per-sequence sides ---------------------------------------------------------------
+def test_unknown_name_is_rejected():
+    with pytest.raises(ValueError, match="got 'middle'"):
+        pad_sizes(length=2, target=5, side='middle')
 
 
-def test_each_sequence_can_have_its_own_side(tok):
-    out = pad_sequences(tok(['AC', 'AC', 'AC'], batched=False), side=['left', 'right', 'center'], length=4)
-    assert out['attention_mask'].tolist() == [[0, 0, 1, 1], [1, 1, 0, 0], [0, 1, 1, 0]]
+# -- per-sequence sides ----------------------------------------------------------------
 
 
-def test_wrong_number_of_sides_is_rejected(tok):
-    with pytest.raises(TokenizationError, match='one side or one per sequence'):
-        pad_sequences(tok(['AC', 'AC'], batched=False), side=['left'])
+def test_each_sequence_can_have_its_own_side():
+    assert pad(['AC', 'AC', 'AC'], side=['left', 'right', 'center'], length=4) == [
+        '--AC',
+        'AC--',
+        '-AC-',
+    ]
 
 
-# -- targets --------------------------------------------------------------------------
+def test_wrong_number_of_sides_is_rejected():
+    with pytest.raises(ValueError, match='matching the number of sequences'):
+        pad(['AC', 'AC'], side=['left'])
 
 
-def test_default_target_is_the_longest(tok):
-    out = pad_sequences(tok(['ACGTA', 'AC'], batched=False))
-    assert out['input_ids'].shape == (2, 5)
+# -- targets ----------------------------------------------------------------------------
 
 
-def test_explicit_target_longer_than_every_sequence(tok):
-    out = pad_sequences(tok(['ACGT', 'AC'], batched=False), side='right', length=10)
-    assert out['input_ids'].shape == (2, 10)
-    assert out['attention_mask'].sum().item() == 6
+def test_default_target_is_the_longest():
+    assert [len(s) for s in pad(['ACGTA', 'AC'])] == [5, 5]
 
 
-def test_padding_never_truncates(tok):
-    with pytest.raises(TokenizationError, match='does not truncate'):
-        pad_sequences(tok(['ACGTACGT'], batched=False), length=4)
+def test_explicit_target_longer_than_every_sequence():
+    out = pad(['ACGT', 'AC'], side='right', length=10)
+    assert [len(s) for s in out] == [10, 10]
+    assert sum(c != PAD_CHAR for s in out for c in s) == 6
 
 
-def test_side_none_with_a_longer_target_is_an_error(tok):
+def test_padding_never_truncates():
+    with pytest.raises(ValueError, match='does not truncate'):
+        pad(['ACGTACGT'], length=4)
+
+
+def test_side_none_with_a_longer_target_is_an_error():
     """None means 'do not pad', which cannot also mean 'reach this length'."""
-    with pytest.raises(TokenizationError, match='cannot be combined'):
-        pad_sequences(tok(['ACGT', 'AC'], batched=False), side=None)
+    with pytest.raises(ValueError, match='cannot be combined'):
+        pad(['ACGT', 'AC'], side=None)
 
 
-# -- round trip -----------------------------------------------------------------------
+# -- round trip ---------------------------------------------------------------------------
 
 
-def test_padding_is_invisible_to_the_model(tok):
-    """PAD_INDEX is N, an all-zero one-hot column, so it adds nothing to a convolution."""
+def test_padded_strings_tokenize_to_the_pad_id(tok):
+    ids = tok(pad(['ACGT', 'AC'], side='right'))['input_ids']
+    assert ids[1].tolist() == [0, 1, PAD_INDEX, PAD_INDEX]
+
+
+def test_padding_is_the_all_zero_column_to_the_model(tok):
+    """PAD and N are the same column once one-hot; the distinction lives on the ids."""
     from parnet.tokenization import ids_to_onehot
 
-    out = pad_sequences(tok(['ACGT', 'AC'], batched=False), side='right')
-    oh = ids_to_onehot(out['input_ids'])
+    oh = ids_to_onehot(tok(pad(['ACGT', 'AC'], side='right'))['input_ids'])
     assert torch.equal(oh[1, :, 2:], torch.zeros(4, 2))
     assert oh[1, :, :2].sum() == 2

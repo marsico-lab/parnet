@@ -17,21 +17,21 @@ sources were concatenated.
 
 Everything else is an error that names the offending positions, because the failures this
 module exists to prevent were all caused by something being quietly replaced by zeros.
+
+Padding is not done here; it happens in nucleotide space before tokenizing, see
+:func:`parnet.padding.pad`. What this module does is give the pad character its own token
+id, so that a padded batch still describes itself.
 """
 
 from __future__ import annotations
 
 import warnings
+from collections.abc import Sequence
+from typing import Literal
 
 import torch
 
-__all__ = ['RnaTokenizer', 'ids_to_onehot', 'TokenizationError']
-
-#: Channel order. ``T`` and ``U`` share channel 3; ``N`` is channel 4 and one-hots to zeros.
-VOCAB: dict[str, int] = {'A': 0, 'C': 1, 'G': 2, 'U': 3, 'T': 3, 'N': 4}
-
-#: Number of real channels the model consumes. ``N`` is represented as an all-zero column.
-N_CHANNELS = 4
+__all__ = ['RnaTokenizer', 'ids_to_onehot', 'TokenizationError', 'PAD_CHAR', 'PAD_INDEX']
 
 #: Padding has its own id, distinct from ``N``.
 #:
@@ -48,9 +48,24 @@ N_CHANNELS = 4
 #: is already gone, because padding and ``N`` are the same column there.
 PAD_INDEX = 5
 
+#: The character padding is written as, in nucleotide space.
+#:
+#: Chosen for legibility: a padded sequence can be printed and read. A sequence that
+#: genuinely carries alignment gaps would be read as padded, which is accepted as not a
+#: practical concern for this model's inputs.
+PAD_CHAR = '-'
+
+#: Channel order. ``T`` and ``U`` share channel 3; ``N`` is channel 4 and one-hots to zeros.
+VOCAB: dict[str, int] = {'A': 0, 'C': 1, 'G': 2, 'U': 3, 'T': 3, 'N': 4, PAD_CHAR: PAD_INDEX}
+
+#: Number of real channels the model consumes. ``N`` is represented as an all-zero column.
+N_CHANNELS = 4
+
 #: Reverse of :data:`VOCAB`, for :meth:`RnaTokenizer.decode`. ``T`` is not represented:
 #: channel 3 decodes to ``U``, since the two share an id and RNA is the model's domain.
-ID_TO_CHAR: dict[int, str] = {0: 'A', 1: 'C', 2: 'G', 3: 'U', 4: 'N', PAD_INDEX: '-'}
+ID_TO_CHAR: dict[int, str] = {0: 'A', 1: 'C', 2: 'G', 3: 'U', 4: 'N', PAD_INDEX: PAD_CHAR}
+
+_ALPHABET = 'ACGTUN' + PAD_CHAR
 
 
 class TokenizationError(ValueError):
@@ -81,7 +96,7 @@ class RnaTokenizer:
 
         Raises:
             TokenizationError: if the sequence mixes ``T`` and ``U``, or contains a
-                character outside ``ACGTUN`` (case-insensitive). The message names the
+                character outside ``ACGTUN`` and the pad character. The message names the
                 offending positions, 0-based.
         """
         if not isinstance(sequence, str):
@@ -113,64 +128,71 @@ class RnaTokenizer:
         if bad:
             shown = bad[:10]
             raise TokenizationError(
-                f'{len(bad)} character(s) outside ACGTUN. First offenders (position, '
-                f'character): {shown}. IUPAC ambiguity codes and gaps are not accepted; '
-                'resolve or mask them to N explicitly, so the choice is yours and visible.'
+                f'{len(bad)} character(s) outside {_ALPHABET}. First offenders (position, '
+                f'character): {shown}. IUPAC ambiguity codes are not accepted; resolve or '
+                'mask them to N explicitly, so the choice is yours and visible.'
             )
         return [VOCAB[c] for c in seq]
 
     # -- batch -----------------------------------------------------------------------
     def __call__(
         self,
-        sequences: str | list[str],
+        sequences: str | Sequence[str],
         *,
-        return_tensors: str | None = 'pt',
-        batched: bool = True,
-    ) -> dict[str, torch.Tensor | list]:
-        """Encode one or more sequences.
+        return_tensors: Literal['pt'] | None = 'pt',
+        batched: bool | None = None,
+    ) -> dict[str, torch.Tensor | list[list[int]]]:
+        """Encode one or more sequences into one ``(batch, length)`` tensor.
 
-        This tokenizer does not pad. Where a short sequence sits inside a window is a
-        modelling choice, not a tokenization detail, and in a position-sensitive model it
-        moves every prediction; see :func:`parnet.padding.pad_sequences`.
+        The output shape is always the same: ``(1, L)`` for a single string, ``(B, L)``
+        for a list. Ragged input raises rather than returning a second shape, so that
+        anything downstream can rely on one format.
 
         Args:
-            sequences: A single sequence or a list of them.
-            return_tensors: ``"pt"`` for ``torch.long`` tensors, ``None`` for plain lists.
-            batched: ``True`` stacks the sequences into one ``(B, L)`` tensor and requires
-                them to be the same length. ``False`` returns a list of 1-D tensors, one
-                per sequence, leaving ragged input ragged.
+            sequences: A single sequence, or a sequence of them.
+            return_tensors: ``"pt"`` for a ``torch.long`` tensor, ``None`` for plain lists.
+            batched: Removed. Accepted only to give a useful error.
 
         Returns:
-            ``{"input_ids": ...}`` — a ``(B, L)`` tensor when ``batched``, otherwise a
-            list of 1-D tensors. No ``attention_mask``: nothing here invents positions, so
-            every position returned is real.
+            ``{"input_ids": ...}``. No ``attention_mask``: padding carries its own id, so
+            the ids describe themselves and nothing has to travel alongside them.
+
+        Raises:
+            TokenizationError: if the sequences have different lengths. Pad them first
+                with :func:`parnet.padding.pad`, which makes you say on which side the
+                padding goes, or tokenize them one at a time in your own loop.
         """
+        if batched is not None:
+            raise TokenizationError(
+                'batched= was removed. The tokenizer now always returns one (batch, length) '
+                'tensor and raises on ragged input. For sequences of different lengths, pad '
+                'them first with parnet.padding.pad(sequences, side=...), or tokenize them '
+                'one at a time in your own loop.'
+            )
         if isinstance(sequences, str):
             sequences = [sequences]
+        sequences = list(sequences)
         if len(sequences) == 0:
             raise TokenizationError('no sequences given')
 
         ids = [self.encode(s) for s in sequences]
 
+        lengths = {len(x) for x in ids}
+        if len(lengths) > 1:
+            raise TokenizationError(
+                f'sequences have different lengths {sorted(lengths)}, so they cannot be '
+                'stacked into one (batch, length) tensor. Either pad them first with '
+                'parnet.padding.pad(sequences, side=...), which makes you say on which side '
+                'the padding goes, or tokenize them one at a time in your own loop.'
+            )
+
         if return_tensors is None:
             return {'input_ids': ids}
         if return_tensors != 'pt':
             raise TokenizationError(f"return_tensors must be 'pt' or None, got {return_tensors!r}")
-
-        if not batched:
-            return {'input_ids': [torch.tensor(x, dtype=torch.long) for x in ids]}
-
-        lengths = {len(x) for x in ids}
-        if len(lengths) > 1:
-            raise TokenizationError(
-                f'sequences have different lengths {sorted(lengths)} and batched=True. '
-                'Either pass batched=False to get a list of 1-D tensors, or pad them '
-                'yourself with parnet.padding.pad_sequences, which makes you say on which '
-                'side the padding goes.'
-            )
         return {'input_ids': torch.tensor(ids, dtype=torch.long)}
 
-    def decode(self, input_ids: torch.Tensor | list[int], *, keep_padding: bool = False) -> str:
+    def decode(self, input_ids: torch.Tensor | Sequence[int], *, keep_padding: bool = False) -> str:
         """Turn ids back into a sequence.
 
         Together with the dedicated padding id this makes a padded batch reversible: the
@@ -178,7 +200,8 @@ class RnaTokenizer:
 
         Args:
             input_ids: Ids for ONE sequence, as a 1-D tensor or a list.
-            keep_padding: Render padded positions as ``-`` instead of dropping them.
+            keep_padding: Render padded positions as the pad character instead of dropping
+                them.
 
         Returns:
             The sequence in ``ACGUN``. ``T`` does not come back: it shares an id with ``U``,
@@ -195,7 +218,7 @@ class RnaTokenizer:
             chars = [ID_TO_CHAR[int(i)] for i in input_ids]
         except KeyError as error:
             raise TokenizationError(f'id {error.args[0]} is not in the vocabulary') from None
-        return ''.join(chars) if keep_padding else ''.join(c for c in chars if c != '-')
+        return ''.join(chars) if keep_padding else ''.join(c for c in chars if c != PAD_CHAR)
 
     def to_onehot(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Convert ids to the ``(B, 4, L)`` one-hot the model consumes.

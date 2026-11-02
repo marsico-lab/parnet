@@ -16,10 +16,14 @@ from . import (
     losses,
     metrics,
     models,
+    outputs,
+    padding,
     tokenization,
 )
 from .data import datasets
 from .finetuning import set_trainable, stage_names, trainable_stages
+from .outputs import to_probs
+from .padding import pad
 from .tokenization import RnaTokenizer, ids_to_onehot
 
 #: Default seed, kept so callers can refer to the value parnet used to set implicitly.
@@ -36,9 +40,13 @@ __all__ = [
     'losses',
     'metrics',
     'models',
+    'outputs',
+    'pad',
+    'padding',
     'set_seed',
     'set_trainable',
     'stage_names',
+    'to_probs',
     'tokenization',
     'trainable_stages',
     'use_tensor_cores',
